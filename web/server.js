@@ -45,6 +45,31 @@ try { fs.mkdirSync(STORE_ROOT, { recursive: true }); } catch (_) {}
 const GITHUB_TOKEN = (process.env.GITHUB_TOKEN || '').trim();
 const USE_GIST = GITHUB_TOKEN.length > 0;
 
+// Envelope wraps stored creds with a per-session bearer token so anyone who
+// merely guesses the ID cannot fetch the underlying credentials. Older bare-JSON
+// files remain readable (deprecated) so existing SESSION_IDs don't break.
+const ENVELOPE_VERSION = 1;
+function makeEnvelope(credsJson) {
+  const token = crypto.randomBytes(24).toString('base64url');
+  const envelope = JSON.stringify({ __titanmd_v: ENVELOPE_VERSION, token, creds: credsJson });
+  return { token, envelope };
+}
+function parseEnvelope(raw) {
+  try {
+    const obj = JSON.parse(raw);
+    if (obj && obj.__titanmd_v === ENVELOPE_VERSION && typeof obj.token === 'string' && typeof obj.creds === 'string') {
+      return { token: obj.token, creds: obj.creds };
+    }
+  } catch (_) {}
+  return null;
+}
+function timingSafeEq(a, b) {
+  const ab = Buffer.from(String(a || ''));
+  const bb = Buffer.from(String(b || ''));
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
 async function gistCreate(credsJson) {
   const r = await fetch('https://api.github.com/gists', {
     method: 'POST',
@@ -181,20 +206,21 @@ async function startSocket(session) {
         }
         const json = fs.readFileSync(credsPath, 'utf8');
         let sessionString;
+        const { token, envelope } = makeEnvelope(json);
 
         if (session.customId) {
           // Custom human-named ID → disk (only place that supports arbitrary
           // names; Gist IDs are server-assigned 32-char hashes).
-          try { fs.writeFileSync(path.join(STORE_ROOT, session.customId + '.json'), json, 'utf8'); }
+          try { fs.writeFileSync(path.join(STORE_ROOT, session.customId + '.json'), envelope, 'utf8'); }
           catch (e) { console.warn('failed to persist creds:', e.message); }
-          sessionString = 'TITAN~' + session.customId;
+          sessionString = 'TITAN~' + session.customId + '~' + token;
         } else if (USE_GIST) {
           // GITHUB_TOKEN is set → short Gist ID by default. Persistent forever,
           // no disk needed, survives Render restarts.
           try {
-            const gistId = await gistCreate(json);
+            const gistId = await gistCreate(envelope);
             console.log('[titan-md-web] session stored as gist', gistId);
-            sessionString = 'TITAN~' + gistId;
+            sessionString = 'TITAN~' + gistId + '~' + token;
           } catch (e) {
             console.error('[titan-md-web] gist storage failed, falling back to inline base64:', e.message);
             sessionString = 'TITAN~' + Buffer.from(json).toString('base64');
@@ -405,18 +431,42 @@ app.post('/api/session/:id/cancel', (req, res) => {
 });
 
 // Endpoint the bot calls on boot to materialize creds.json from the short ID.
+// Auth: caller must present the per-session token issued at pairing time via
+// `?t=<token>` or `Authorization: Bearer <token>`. Envelope-shaped storage
+// (new sessions) enforces this; pre-envelope bare-JSON files are served with
+// a deprecation warning header so existing SESSION_IDs keep working — those
+// should be re-paired.
 // Accepts:
 //   - GitHub gist ID (20-40 alnum chars) — fetched from Gist API
 //   - File-backed short ID (3-32 alnum/_-) — read from local disk
+function bearerToken(req) {
+  if (req.query && req.query.t) return String(req.query.t);
+  const h = req.get('authorization') || '';
+  const m = /^Bearer\s+(.+)$/i.exec(h);
+  return m ? m[1].trim() : '';
+}
+
 app.get('/api/session/fetch/:id', async (req, res) => {
   const id = String(req.params.id || '');
+  const supplied = bearerToken(req);
+
   // Gist IDs are 20-40 alphanumeric — try that path first if token configured
   if (USE_GIST && /^[a-zA-Z0-9]{20,40}$/.test(id)) {
     try {
-      const creds = await gistRead(id);
-      if (creds) {
+      const raw = await gistRead(id);
+      if (raw) {
+        const env = parseEnvelope(raw);
+        if (env) {
+          if (!supplied || !timingSafeEq(env.token, supplied)) {
+            return res.status(401).json({ error: 'invalid or missing session token' });
+          }
+          res.setHeader('Content-Type', 'application/json');
+          return res.send(env.creds);
+        }
+        // Legacy bare-JSON gist (pre-envelope) — allow but flag.
+        res.setHeader('X-Titan-Deprecated', 'legacy-untokenized-session');
         res.setHeader('Content-Type', 'application/json');
-        return res.send(creds);
+        return res.send(raw);
       }
     } catch (e) {
       console.warn('[titan-md-web] gist read error:', e.message);
@@ -430,9 +480,23 @@ app.get('/api/session/fetch/:id', async (req, res) => {
   if (!fs.existsSync(file)) {
     return res.status(404).json({ error: 'session not found or expired' });
   }
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); }
+  catch (e) { return res.status(500).json({ error: 'read failed' }); }
+  const env = parseEnvelope(raw);
+  if (env) {
+    if (!supplied || !timingSafeEq(env.token, supplied)) {
+      return res.status(401).json({ error: 'invalid or missing session token' });
+    }
+    try { fs.utimesSync(file, new Date(), new Date()); } catch (_) {}
+    res.setHeader('Content-Type', 'application/json');
+    return res.send(env.creds);
+  }
+  // Legacy bare-JSON file (pre-envelope) — allow but flag.
   try { fs.utimesSync(file, new Date(), new Date()); } catch (_) {}
+  res.setHeader('X-Titan-Deprecated', 'legacy-untokenized-session');
   res.setHeader('Content-Type', 'application/json');
-  res.sendFile(file);
+  return res.send(raw);
 });
 
 app.get('/healthz', (_req, res) => res.json({ ok: true, sessions: sessions.size, uptime: process.uptime() }));
